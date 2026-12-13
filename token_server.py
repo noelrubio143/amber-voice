@@ -3,7 +3,7 @@
 AMBER voice - token + seat server for LiveKit (stdlib only, no pip needed).
 
 Endpoints (all JSON, behind Caddy under /api/):
-  POST /api/token        {room, name}                 -> {token, url, identity}
+  POST /api/token        {room, name, device}         -> {token, url, identity}
   POST /api/seat         {seat}   (Bearer <token>)    -> {ok, seat}
   POST /api/leave        (Bearer <token>)             -> {ok}
   POST /api/admin/kick   {room, identity}  (X-Admin-Key)
@@ -24,7 +24,9 @@ ADMIN_KEY = os.environ.get("ADMIN_KEY", "")
 SEATS = int(os.environ.get("SEATS", "20"))
 MAX_LISTENERS = int(os.environ.get("MAX_LISTENERS", "200"))
 BIND_HOST, BIND_PORT = os.environ.get("BIND", "127.0.0.1:8787").split(":")
-RATE_PER_MIN = int(os.environ.get("RATE_PER_MIN", "40"))
+RATE_PER_MIN = int(os.environ.get("RATE_PER_MIN", "40"))          # per phone
+RATE_IP_PER_MIN = int(os.environ.get("RATE_IP_PER_MIN", "1000"))  # per IP: high, VPN users share one
+RATE_NOID_PER_MIN = int(os.environ.get("RATE_NOID_PER_MIN", "200"))  # old apps that send no device id
 
 ROOM_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 LOCK = threading.Lock()
@@ -116,17 +118,31 @@ def set_seat(room, identity, seat):
 
 
 # ---------- rate limit ----------
-HITS = {}
+# Every phone is counted by its own id (device header, or its join token), NOT by its IP,
+# so many people on the same VPN / carrier address never block each other.
+# The IP only has a high ceiling against floods.
+HITS_IP, HITS_WHO = {}, {}
 
 
-def limited(ip):
+def _hit(table, key, limit):
     now = time.time()
-    arr = [t for t in HITS.get(ip, []) if now - t < 60]
+    arr = [t for t in table.get(key, []) if now - t < 60]
     arr.append(now)
-    HITS[ip] = arr
-    if len(HITS) > 5000:
-        HITS.clear()
-    return len(arr) > RATE_PER_MIN
+    table[key] = arr
+    if len(table) > 5000:
+        for k in [k for k, v in table.items() if not v or now - v[-1] >= 60]:
+            table.pop(k, None)
+        if len(table) > 5000:
+            table.clear()
+    return len(arr) > limit
+
+
+def limited(ip, who):
+    if _hit(HITS_IP, ip, RATE_IP_PER_MIN):
+        return True
+    if who:
+        return _hit(HITS_WHO, who, RATE_PER_MIN)
+    return _hit(HITS_WHO, "ip:" + ip, RATE_NOID_PER_MIN)
 
 
 # ---------- user rooms ----------
@@ -216,6 +232,14 @@ class H(BaseHTTPRequestHandler):
     def ip(self):
         return self.headers.get("X-Forwarded-For", self.client_address[0]).split(",")[0].strip()
 
+    def who_key(self):
+        """Who is asking, for rate limiting: the phone's id, or its join token, else None."""
+        dev = clean(self.headers.get("X-Device", ""), 64)
+        if dev:
+            return "d:" + dev
+        c = self.caller()
+        return "t:" + c[1] if c else None
+
     def send(self, code, obj):
         data = json.dumps(obj).encode()
         self.send_response(code)
@@ -273,7 +297,7 @@ class H(BaseHTTPRequestHandler):
         self.send(404, {"error": "not found"})
 
     def do_POST(self):
-        if limited(self.ip()):
+        if limited(self.ip(), self.who_key()):
             return self.send(429, {"error": "slow down"})
         path = urlparse(self.path).path
         try:

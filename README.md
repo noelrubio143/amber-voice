@@ -53,6 +53,14 @@ curl -X POST -H "X-Admin-Key: $KEY" -d '{"room":"<room>","identity":"<id>"}' $UR
 curl -X POST -H "X-Admin-Key: $KEY" -d '{"room":"<room>","identity":"<id>"}' $URL/api/admin/kick
 ```
 
+## Rate limit (VPN friendly)
+
+Requests are counted **per phone** (its device id), not per IP, so many people on one VPN
+address never block each other. Each IP only has a high ceiling against floods.
+`/etc/amber-voice/env` (all optional): `RATE_PER_MIN` (per phone, default 40),
+`RATE_IP_PER_MIN` (per IP, default 1000), `RATE_NOID_PER_MIN` (old apps without a device id, default 200).
+Bans are per phone too, never per IP.
+
 ## Settings
 
 `/etc/amber-voice/env`: `SEATS` (default 20), `MAX_LISTENERS` per room (default 200).
