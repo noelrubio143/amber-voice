@@ -39,6 +39,7 @@ Endpoints (all JSON, behind Caddy under /api/):
   POST /api/call/end     {dev?} (X-Device | X-Admin-Key)  hang up / decline
   POST /api/gccall/join  {device, name}            join the group voice chat -> {token, url, room, identity}
   GET  /api/gccall/who                             names in the group voice chat
+  GET  /api/staff/me                       (X-Staff-Key)  helper login check; staff keys can also use support/threads, thread, reply, gc/send, notify/admin
   GET  /api/health
 
 Admin = whoever sends the right X-Admin-Key. An admin joins with an identity that starts with
@@ -55,6 +56,15 @@ API_SECRET = os.environ["LIVEKIT_API_SECRET"]
 LK_INTERNAL = os.environ.get("LIVEKIT_URL_INTERNAL", "http://127.0.0.1:7880").rstrip("/")
 PUBLIC_WS_URL = os.environ["PUBLIC_WS_URL"]
 ADMIN_KEY = os.environ.get("ADMIN_KEY", "")
+# helpers for the AMBER ADMIN CHAT app: STAFF_KEYS="Juan:<key>,Maria:<key>" (key >= 16 chars).
+# A staff key can only read/answer customer chats + write in the group chat. Nothing else.
+STAFF = {}
+for _p in os.environ.get("STAFF_KEYS", "").split(","):
+    if ":" in _p:
+        _n, _k = _p.split(":", 1)
+        _n, _k = re.sub(r"[^\w .-]", "", _n.strip())[:24], _k.strip()
+        if _n and len(_k) >= 16:
+            STAFF[_k] = _n
 SEATS = int(os.environ.get("SEATS", "10"))
 MAX_LISTENERS = int(os.environ.get("MAX_LISTENERS", "200"))
 BIND_HOST, BIND_PORT = os.environ.get("BIND", "127.0.0.1:8787").split(":")
@@ -588,10 +598,28 @@ class H(BaseHTTPRequestHandler):
         k = self.headers.get("X-Admin-Key", "")
         return bool(ADMIN_KEY) and hmac.compare_digest(k, ADMIN_KEY)
 
+    def staff_name(self):
+        k = self.headers.get("X-Staff-Key", "")
+        if not k:
+            return None
+        for sk, nm in STAFF.items():
+            if hmac.compare_digest(k, sk):
+                return nm
+        return None
+
+    def is_helper(self):
+        """The owner (admin key) or a staff helper (staff key)."""
+        return self.is_admin() or self.staff_name() is not None
+
     def do_GET(self):
         u = urlparse(self.path)
         if u.path == "/api/health":
             return self.send(200, {"ok": True, "seats": SEATS})
+        if u.path == "/api/staff/me":
+            nm = self.staff_name()
+            if nm is None:
+                return self.send(403, {"error": "forbidden"})
+            return self.send(200, {"ok": True, "name": nm})
         if u.path == "/api/rooms":
             rooms = [{"room": k, "name": r["name"], "locked": bool(r.get("pass")),
                       "admin": k == ADMIN_ROOM} for k, r in list(ROOMS.items())]
@@ -750,7 +778,7 @@ class H(BaseHTTPRequestHandler):
 
         wait = max(0, min(25, num("wait", 25)))
         admin = u.path.endswith("/admin")
-        if admin and not self.is_admin():
+        if admin and not self.is_helper():
             return self.send(403, {"error": "forbidden"})
         dev = self.dev_header()
         if not admin and not dev:
@@ -830,7 +858,7 @@ class H(BaseHTTPRequestHandler):
                 reset = after > t["seq"] or stale(t.get("rev", 0))
                 return self.send(200, {"rev": t.get("rev", 0), "msgs": msgs_after(t["msgs"], 0 if reset else after),
                                        "seq": t["seq"], "reset": reset})
-        if not self.is_admin():
+        if not self.is_helper():
             return self.send(403, {"error": "forbidden"})
         if u.path == "/api/support/threads":
             with SUP_LOCK:
@@ -859,6 +887,7 @@ class H(BaseHTTPRequestHandler):
     def support_post(self, path):
         b = self.body()
         admin = self.is_admin()
+        staff = None if admin else self.staff_name()
         dev = clean(b.get("device") or self.dev_header(), 64)
         name = clean(b.get("name", ""), 24) or "Customer"
         text = clean(b.get("text", ""), 300)
@@ -880,6 +909,8 @@ class H(BaseHTTPRequestHandler):
         if path == "/api/gc/send":
             if admin:
                 name = "Admin"
+            elif staff:
+                name = staff
             elif not dev or dev in BANNED:
                 return self.send(403, {"error": "not allowed"})
             if not text:
@@ -888,13 +919,13 @@ class H(BaseHTTPRequestHandler):
                 GC["seq"] += 1
                 m = {"id": GC["seq"], "name": name, "text": text, "t": int(time.time()),
                      "dv": dv_of(dev), "dev": dev}
-                if admin:
+                if admin or staff:
                     m["adm"] = True
                 GC["msgs"] = (GC["msgs"] + [m])[-GC_MAX_MSGS:]
             save_soon()
             bump()
             return self.send(200, {"ok": True})
-        if not admin:
+        if not (admin or staff):
             return self.send(403, {"error": "forbidden"})
         if path == "/api/support/reply":
             tdev = clean(b.get("dev", ""), 64)
@@ -908,6 +939,8 @@ class H(BaseHTTPRequestHandler):
             save_soon()
             bump()
             return self.send(200, {"ok": True})
+        if not admin:
+            return self.send(403, {"error": "owner only"})
         if path == "/api/support/delete":
             with SUP_LOCK:
                 SUPPORT.pop(clean(b.get("dev", ""), 64), None)

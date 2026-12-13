@@ -1,0 +1,153 @@
+#!/usr/bin/env bash
+# ambervoice - menu para sa AMBER voice server (admin key, staff keys, LiveKit keys)
+ENV=/etc/amber-voice/env
+SVC=amber-voice
+
+[ "$(id -u)" -eq 0 ] || { echo "Patakbuhin bilang root: sudo ambervoice"; exit 1; }
+[ -f "$ENV" ] || { echo "Walang $ENV. Naka-install ba ang amber-voice?"; exit 1; }
+
+G=$'\033[32m'; C=$'\033[36m'; Y=$'\033[33m'; R=$'\033[31m'; B=$'\033[1m'; N=$'\033[0m'
+
+getv() { grep -m1 "^$1=" "$ENV" | cut -d= -f2-; }
+
+setv() {  # setv NAME VALUE
+  sed -i "/^$1=/d" "$ENV"
+  echo "$1=$2" >> "$ENV"
+  chmod 600 "$ENV"
+}
+
+restart() {
+  systemctl restart "$SVC" && echo "${G}Na-restart ang server.${N}" || echo "${R}Hindi na-restart. Tingnan: journalctl -u $SVC -n 30 --no-pager${N}"
+}
+
+pause() { echo; read -rp "Enter para bumalik... " _; }
+
+url() { getv PUBLIC_WS_URL | sed 's#^wss://#https://#; s#^ws://#http://#'; }
+
+show_admin() {
+  clear
+  echo "${B}ADMIN KEY (owner, huwag ibigay kahit kanino)${N}"
+  echo
+  echo "  ${G}$(getv ADMIN_KEY)${N}"
+  pause
+}
+
+show_livekit() {
+  clear
+  echo "${B}LIVEKIT KEYS${N}"
+  echo
+  echo "  API key   : ${G}$(getv LIVEKIT_API_KEY)${N}"
+  echo "  API secret: ${G}$(getv LIVEKIT_API_SECRET)${N}"
+  pause
+}
+
+staff_list() {
+  STAFF_RAW="$(getv STAFF_KEYS)"
+  NAMES=(); KEYS=()
+  local IFS=',' item
+  for item in $STAFF_RAW; do
+    [ -n "$item" ] || continue
+    NAMES+=("${item%%:*}"); KEYS+=("${item#*:}")
+  done
+}
+
+staff_save() {
+  local out="" i
+  for i in "${!NAMES[@]}"; do
+    out+="${out:+,}${NAMES[$i]}:${KEYS[$i]}"
+  done
+  setv STAFF_KEYS "$out"
+  restart
+}
+
+staff_menu() {
+  while true; do
+    clear
+    staff_list
+    echo "${B}STAFF KEYS${N}  (para sa AMBER ADMIN CHAT app)"
+    echo "Server: ${C}$(url)${N}"
+    echo
+    if [ "${#NAMES[@]}" -eq 0 ]; then
+      echo "  ${Y}Wala pang staff key.${N}"
+    else
+      for i in "${!NAMES[@]}"; do
+        echo "  $((i+1))) ${B}${NAMES[$i]}${N}"
+        echo "     ${G}${KEYS[$i]}${N}"
+      done
+    fi
+    echo
+    echo "  a) Magdagdag ng staff"
+    echo "  r) Gumawa ulit ng key (palit ang key ng isang staff)"
+    echo "  d) Magtanggal ng staff"
+    echo "  0) Bumalik"
+    echo
+    read -rp "Piliin: " ch
+    case "$ch" in
+      a|A)
+        read -rp "Pangalan ng staff (letters/numbers lang): " nm
+        if [[ ! "$nm" =~ ^[A-Za-z0-9._\ -]{1,24}$ ]]; then
+          echo "${R}Hindi valid ang pangalan.${N}"; sleep 2; continue
+        fi
+        k="$(openssl rand -hex 16)"
+        NAMES+=("$nm"); KEYS+=("$k")
+        staff_save
+        echo; echo "Staff key ni ${B}$nm${N}: ${G}$k${N}"
+        pause ;;
+      r|R)
+        [ "${#NAMES[@]}" -gt 0 ] || { echo "Walang staff."; sleep 1; continue; }
+        read -rp "Numero ng staff: " n
+        if [[ "$n" =~ ^[0-9]+$ ]] && [ "$n" -ge 1 ] && [ "$n" -le "${#NAMES[@]}" ]; then
+          KEYS[$((n-1))]="$(openssl rand -hex 16)"
+          staff_save
+          echo; echo "Bagong key ni ${B}${NAMES[$((n-1))]}${N}: ${G}${KEYS[$((n-1))]}${N}"
+          pause
+        fi ;;
+      d|D)
+        [ "${#NAMES[@]}" -gt 0 ] || { echo "Walang staff."; sleep 1; continue; }
+        read -rp "Numero ng buburahin: " n
+        if [[ "$n" =~ ^[0-9]+$ ]] && [ "$n" -ge 1 ] && [ "$n" -le "${#NAMES[@]}" ]; then
+          unset "NAMES[$((n-1))]" "KEYS[$((n-1))]"
+          NAMES=("${NAMES[@]}"); KEYS=("${KEYS[@]}")
+          staff_save
+          sleep 1
+        fi ;;
+      0|"") return ;;
+    esac
+  done
+}
+
+status() {
+  clear
+  echo "${B}STATUS${N}"
+  echo
+  echo "  Server URL : ${C}$(url)${N}"
+  echo "  amber-voice: $(systemctl is-active $SVC)"
+  echo "  livekit    : $(docker inspect -f '{{.State.Status}}' amber-livekit 2>/dev/null || echo 'hindi makita')"
+  echo "  caddy      : $(systemctl is-active caddy)"
+  echo -n "  health     : "
+  curl -m 5 -fsS "$(url)/api/health" 2>/dev/null || echo "${R}walang sagot${N}"
+  echo
+  pause
+}
+
+while true; do
+  clear
+  echo "${B}${C}=== AMBER VOICE MENU ===${N}"
+  echo
+  echo "  1) Admin key"
+  echo "  2) Staff keys"
+  echo "  3) LiveKit API key at secret"
+  echo "  4) Status ng server"
+  echo "  5) I-restart ang server"
+  echo "  0) Labas"
+  echo
+  read -rp "Piliin: " m
+  case "$m" in
+    1) show_admin ;;
+    2) staff_menu ;;
+    3) show_livekit ;;
+    4) status ;;
+    5) restart; sleep 2 ;;
+    0|q|"") clear; exit 0 ;;
+  esac
+done

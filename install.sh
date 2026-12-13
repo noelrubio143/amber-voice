@@ -113,6 +113,7 @@ LIVEKIT_API_SECRET=$LIVEKIT_API_SECRET
 LIVEKIT_URL_INTERNAL=http://127.0.0.1:7880
 PUBLIC_WS_URL=wss://$DOMAIN
 ADMIN_KEY=$ADMIN_KEY
+STAFF_KEYS=${STAFF_KEYS:-}
 SEATS=10
 MAX_LISTENERS=200
 BIND=127.0.0.1:8787
@@ -166,6 +167,9 @@ StateDirectory=amber-voice
 WantedBy=multi-user.target
 UNIT
 # nobody must be able to read the env through systemd only (root reads it), so nothing else to do
+
+# menu command: type  ambervoice  to see the keys
+curl -fsSL "$REPO_RAW/ambervoice" -o /usr/local/bin/ambervoice 2>/dev/null && chmod +x /usr/local/bin/ambervoice || true
 
 info "LiveKit server (Docker)"
 docker rm -f amber-livekit >/dev/null 2>&1 || true
