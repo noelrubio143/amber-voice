@@ -23,6 +23,8 @@ Endpoints (all JSON, behind Caddy under /api/):
   GET  /api/support/thread?dev=&after=  (X-Admin-Key)  one customer's thread
   POST /api/support/reply  {dev, text}  (X-Admin-Key)  owner -> customer
   POST /api/support/delete {dev}        (X-Admin-Key)  clear a thread
+  POST /api/support/delmsg {dev, id}       (X-Admin-Key)  delete one message
+  POST /api/support/clear | /api/gc/clear  (X-Admin-Key)  delete all chats
   POST /api/gc/send        {device, name, text}        write in the group chat
   GET  /api/gc/msgs?after=                             read the group chat
   POST /api/gc/delete {id} | /api/gc/ban {id}  (X-Admin-Key)
@@ -188,7 +190,7 @@ BANNED = {}     # device id -> {"name", "room", "t"}
 WHO = {}        # identity -> {"dev", "name", "room", "t"}   (so an avatar can be banned)
 PASS_FAILS = {}  # room id -> times of wrong passcodes
 SUPPORT = {}    # device id -> {"name","msgs","seq","unread","t"}   (customer <-> owner chat)
-GC = {"msgs": [], "seq": 0}   # the group chat of every customer
+GC = {"msgs": [], "seq": 0, "rev": 0}   # group chat; rev changes when something is deleted
 SUP_LOCK = threading.Lock()
 EVT = threading.Condition()          # woken on every new chat message (long-poll alerts)
 STATS = {"csup": 0, "waiters": 0}    # csup = customer messages since the server started
@@ -253,6 +255,7 @@ def load_state():
         SUPPORT.update(data.get("support") or {})
         g = data.get("gc") or {}
         GC["msgs"], GC["seq"] = g.get("msgs") or [], int(g.get("seq") or 0)
+        GC["rev"] = int(g.get("rev") or 0)
         for rid, d in data.get("rooms", {}).items():
             r = new_room(d.get("name", "Room"), d.get("owner", ""), d.get("dev", ""))
             r["pass"], r["list"], r["now"] = d.get("pass"), d.get("list") or [], d.get("now") or 0
@@ -313,13 +316,18 @@ def saver_loop():
             save_state()
 
 
+def new_rev():
+    """A new number whenever messages are removed, so open chats reload instead of keeping old bubbles."""
+    return int(time.time() * 1000)
+
+
 def sup_thread(dev, name="", create=False):
     t = SUPPORT.get(dev)
     if t is None and create:
         if len(SUPPORT) >= SUP_MAX_THREADS:  # drop the oldest thread
             oldest = min(SUPPORT, key=lambda k: SUPPORT[k].get("t", 0))
             SUPPORT.pop(oldest, None)
-        t = SUPPORT[dev] = {"name": name or "Customer", "msgs": [], "seq": 0, "unread": 0, "t": time.time()}
+        t = SUPPORT[dev] = {"name": name or "Customer", "msgs": [], "seq": 0, "unread": 0, "t": time.time(), "rev": new_rev()}
     return t
 
 
@@ -765,6 +773,7 @@ class H(BaseHTTPRequestHandler):
                 t = SUPPORT.get(dev)
                 tl = t["msgs"][-1] if t and t["msgs"] else None
                 return ({"sup": t["seq"] if t else 0,
+                         "suprev": t.get("rev", 0) if t else 0,
                          "suplast": {"from": tl["from"], "text": tl["text"][:120]} if tl else None,
                          "gc": GC["seq"],
                          "gclast": {"id": g["id"], "name": g["name"], "text": g["text"][:120], "mine": g.get("dv") == me,
@@ -798,13 +807,18 @@ class H(BaseHTTPRequestHandler):
             after = int((q.get("after") or ["0"])[0])
         except ValueError:
             after = 0
+        have = (q.get("rev") or [None])[0]  # the rev the app already shows (old apps send none)
+
+        def stale(rev):
+            return have is not None and have != str(rev)
+
         if u.path == "/api/gc/msgs":
             me = dv_of(self.dev_header())
             with SUP_LOCK:
-                reset = after > GC["seq"]
+                reset = after > GC["seq"] or stale(GC["rev"])
                 msgs = msgs_after(GC["msgs"], 0 if reset else after)
                 return self.send(200, {"msgs": [gc_public(m, me) for m in msgs], "seq": GC["seq"],
-                                       "reset": reset})
+                                       "reset": reset, "rev": GC["rev"]})
         if u.path == "/api/support/msgs":
             dev = self.dev_header()
             if not dev:
@@ -812,9 +826,9 @@ class H(BaseHTTPRequestHandler):
             with SUP_LOCK:
                 t = SUPPORT.get(dev)
                 if not t:
-                    return self.send(200, {"msgs": [], "seq": 0, "reset": after > 0})
-                reset = after > t["seq"]
-                return self.send(200, {"msgs": msgs_after(t["msgs"], 0 if reset else after),
+                    return self.send(200, {"msgs": [], "seq": 0, "reset": after > 0 or stale(0), "rev": 0})
+                reset = after > t["seq"] or stale(t.get("rev", 0))
+                return self.send(200, {"rev": t.get("rev", 0), "msgs": msgs_after(t["msgs"], 0 if reset else after),
                                        "seq": t["seq"], "reset": reset})
         if not self.is_admin():
             return self.send(403, {"error": "forbidden"})
@@ -837,8 +851,8 @@ class H(BaseHTTPRequestHandler):
                 if (q.get("mark") or ["0"])[0] == "1" and t.get("unread"):
                     t["unread"] = 0
                     save_soon()
-                reset = after > t["seq"]
-                return self.send(200, {"name": t["name"], "msgs": msgs_after(t["msgs"], 0 if reset else after),
+                reset = after > t["seq"] or stale(t.get("rev", 0))
+                return self.send(200, {"rev": t.get("rev", 0), "name": t["name"], "msgs": msgs_after(t["msgs"], 0 if reset else after),
                                        "seq": t["seq"], "reset": reset})
         self.send(404, {"error": "not found"})
 
@@ -898,6 +912,35 @@ class H(BaseHTTPRequestHandler):
             with SUP_LOCK:
                 SUPPORT.pop(clean(b.get("dev", ""), 64), None)
             save_soon()
+            bump()
+            return self.send(200, {"ok": True})
+        if path == "/api/support/delmsg":  # remove one message from a customer's chat
+            try:
+                mid = int(b.get("id", 0))
+            except (TypeError, ValueError):
+                return self.send(400, {"error": "bad id"})
+            with SUP_LOCK:
+                t = SUPPORT.get(clean(b.get("dev", ""), 64))
+                if not t:
+                    return self.send(404, {"error": "no thread"})
+                t["msgs"] = [x for x in t["msgs"] if x["id"] != mid]
+                t["rev"] = new_rev()
+            save_soon()
+            bump()
+            return self.send(200, {"ok": True})
+        if path == "/api/support/clear":  # every customer's support chat
+            with SUP_LOCK:
+                SUPPORT.clear()
+                LAST_SUP["v"] = None
+            save_soon()
+            bump()
+            return self.send(200, {"ok": True})
+        if path == "/api/gc/clear":  # the whole group chat (seq keeps counting up)
+            with SUP_LOCK:
+                GC["msgs"] = []
+                GC["rev"] = new_rev()
+            save_soon()
+            bump()
             return self.send(200, {"ok": True})
         if path in ("/api/gc/delete", "/api/gc/ban"):
             try:
@@ -915,6 +958,7 @@ class H(BaseHTTPRequestHandler):
                     if not bad or m.get("adm"):
                         return self.send(400, {"error": "cannot ban"})
                     GC["msgs"] = [x for x in GC["msgs"] if x.get("dev") != bad]
+                GC["rev"] = new_rev()
             if path == "/api/gc/ban":
                 ban_device(bad, m.get("name", ""), "gc")
             save_soon()
