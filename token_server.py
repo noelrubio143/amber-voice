@@ -195,7 +195,7 @@ SUP_LOCK = threading.Lock()
 EVT = threading.Condition()          # woken on every new chat message (long-poll alerts)
 STATS = {"csup": 0, "waiters": 0}    # csup = customer messages since the server started
 LAST_SUP = {"v": None}               # latest customer message {name, text}
-MAX_WAITERS = 600
+MAX_WAITERS = 3000  # phones waiting for alerts at the same time (one small thread each)
 CALLS = {}                  # device id -> {"name","status","t"}   (customer -> owner calls, memory only)
 CALL_RING_SECS = 45
 GC_CALL_ROOM, GC_CALL_MAX = "gc_call", 12
@@ -1126,6 +1126,14 @@ class H(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    threading.stack_size(256 * 1024)  # thousands of waiting threads must stay light
+    ThreadingHTTPServer.request_queue_size = 256
+    try:
+        import resource
+        hard = resource.getrlimit(resource.RLIMIT_NOFILE)[1]
+        resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))
+    except Exception:
+        pass
     load_state()
     save_state()
     threading.Thread(target=sweep, daemon=True).start()
