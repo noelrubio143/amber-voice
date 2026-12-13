@@ -22,7 +22,7 @@ if [ "${1:-}" = "--uninstall" ]; then
   rm -f /etc/systemd/system/amber-voice.service
   docker rm -f amber-livekit 2>/dev/null || true
   rm -rf "$APP_DIR"
-  echo "Kept $CONF_DIR (keys) and Caddy. Delete them manually if you want."
+  echo "Kept $CONF_DIR (keys), Caddy, swap and zram. Delete them manually if you want."
   exit 0
 fi
 
@@ -35,10 +35,59 @@ for p in 80 443; do
   fi
 done
 
-info "Installing packages"
 export DEBIAN_FRONTEND=noninteractive
+
+# ---------- memory: 4 GB swap file + zram (50% of RAM) for small VPS ----------
+setup_swap() {
+  if swapon --show=NAME --noheadings | grep -q '^/swapfile'; then
+    info "Swap file already active"; return
+  fi
+  local avail_kb
+  avail_kb="$(df --output=avail -k / | tail -1 | tr -d ' ')"
+  if [ "$avail_kb" -lt 5242880 ]; then
+    red "Less than 5 GB free on / - skipping the 4 GB swap file."; return
+  fi
+  info "Creating 4 GB swap file"
+  swapoff /swapfile 2>/dev/null || true
+  rm -f /swapfile
+  fallocate -l 4G /swapfile 2>/dev/null || dd if=/dev/zero of=/swapfile bs=1M count=4096 status=none
+  chmod 600 /swapfile
+  mkswap /swapfile >/dev/null
+  if ! swapon --priority 10 /swapfile 2>/dev/null; then
+    # some filesystems do not like fallocate files: write real zeros instead
+    dd if=/dev/zero of=/swapfile bs=1M count=4096 status=none
+    chmod 600 /swapfile; mkswap /swapfile >/dev/null
+    swapon --priority 10 /swapfile || { red "swapon failed (this VPS may not allow swap)."; rm -f /swapfile; return; }
+  fi
+  grep -q '^/swapfile' /etc/fstab || echo '/swapfile none swap sw,pri=10 0 0' >> /etc/fstab
+}
+
+setup_zram() {
+  info "Setting up zram (50% of RAM)"
+  if ! apt-get install -y zram-tools; then
+    red "Could not install zram-tools - continuing with the swap file only."; return
+  fi
+  cat > /etc/default/zramswap <<ZRAM
+ALGO=zstd
+PERCENT=50
+PRIORITY=100
+ZRAM
+  systemctl enable zramswap >/dev/null 2>&1 || true
+  systemctl restart zramswap || red "zram is not available on this VPS - continuing with the swap file only."
+  echo 'vm.swappiness=100' > /etc/sysctl.d/99-amber-swap.conf
+  sysctl -p /etc/sysctl.d/99-amber-swap.conf >/dev/null 2>&1 || true
+}
+
+# repair an interrupted earlier install (e.g. it ran out of memory)
+dpkg --configure -a || true
+apt-get -f install -y || true
+
+setup_swap
+
+info "Installing packages"
 apt-get update -y
 apt-get install -y curl ca-certificates openssl python3 docker.io caddy
+setup_zram
 systemctl enable --now docker
 
 PUBLIC_IP="$(curl -4fsS https://api.ipify.org || true)"
