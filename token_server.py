@@ -129,6 +129,84 @@ def limited(ip):
     return len(arr) > RATE_PER_MIN
 
 
+# ---------- user rooms ----------
+ROOMS, BANNED = {}, set()
+IDLE_DELETE = 3600
+
+
+def clean(v, n):
+    return re.sub(r"[\x00-\x1f<>]", "", str(v)).strip()[:n]
+
+
+def say(r, name, text):
+    r["seq"] += 1
+    r["chat"] = (r["chat"] + [{"id": r["seq"], "name": name, "text": text}])[-100:]
+
+
+def sweep():
+    while True:
+        time.sleep(60)
+        for rid, r in list(ROOMS.items()):
+            try:
+                if participants(rid):
+                    r["used"] = time.time()
+                elif time.time() - r["used"] >= IDLE_DELETE:
+                    ROOMS.pop(rid, None)
+            except Exception:
+                pass  # LiveKit unreachable: keep the room
+
+
+def room_api(h, path):
+    b = h.body()
+    if path == "/api/rooms/create":
+        name, dev = clean(b.get("name", ""), 40), clean(b.get("device", ""), 64)
+        if not name or not dev or dev in BANNED:
+            return h.send(403, {"error": "not allowed"})
+        rid, owner = "r_" + uuid.uuid4().hex[:10], uuid.uuid4().hex
+        ROOMS[rid] = {"name": name, "owner": owner, "used": time.time(), "chat": [],
+                      "seq": 0, "list": [], "now": 0, "who": {}}
+        return h.send(200, {"room": rid, "owner": owner})
+    who = h.caller()
+    rid = who[0] if who else str(b.get("room", ""))
+    r = ROOMS.get(rid)
+    if not r:
+        return h.send(404, {"error": "room deleted"})
+    admin = h.is_admin()
+    boss = admin or hmac.compare_digest(str(b.get("owner", "")), r["owner"])
+    if path == "/api/rooms/delete" and boss:
+        for p in participants(rid):
+            lk("RemoveParticipant", rid, {"room": rid, "identity": p["identity"]})
+        ROOMS.pop(rid, None)
+    elif path == "/api/rooms/ban" and admin:
+        identity = str(b.get("identity", ""))
+        if identity not in r["who"]:
+            return h.send(404, {"error": "unknown user"})
+        BANNED.add(r["who"][identity])
+        lk("RemoveParticipant", rid, {"room": rid, "identity": identity})
+    elif path == "/api/rooms/chat" and who:
+        me = next((p for p in participants(rid) if p.get("identity") == who[1]), None)
+        text = clean(b.get("text", ""), 300)
+        if not me or not text:
+            return h.send(403, {"error": "cannot chat"})
+        say(r, me.get("name", "Guest"), text)
+    elif path == "/api/rooms/add" and boss:
+        url, title = clean(b.get("url", ""), 300), clean(b.get("title", ""), 150)
+        if not url.startswith("https://"):
+            return h.send(400, {"error": "bad url"})
+        r["list"].append({"id": uuid.uuid4().hex[:8], "url": url, "title": title})
+    elif path == "/api/rooms/remove" and boss:
+        i = next((n for n, x in enumerate(r["list"]) if x["id"] == b.get("id")), None)
+        if i is not None:
+            r["list"].pop(i)
+            if i < r["now"]:
+                r["now"] -= 1
+    elif path == "/api/rooms/next" and boss:
+        r["now"] = (r["now"] + 1) % max(1, len(r["list"]))
+    else:
+        return h.send(403, {"error": "forbidden"})
+    h.send(200, {"ok": True})
+
+
 class H(BaseHTTPRequestHandler):
     server_version = "amber-voice"
 
@@ -172,6 +250,16 @@ class H(BaseHTTPRequestHandler):
         u = urlparse(self.path)
         if u.path == "/api/health":
             return self.send(200, {"ok": True, "seats": SEATS})
+        if u.path == "/api/rooms":
+            return self.send(200, {"rooms": [{"room": k, "name": r["name"]}
+                                             for k, r in list(ROOMS.items())]})
+        if u.path == "/api/rooms/state":
+            who = self.caller()
+            r = ROOMS.get(who[0]) if who else None
+            if not r:
+                return self.send(404, {"error": "room deleted"})
+            return self.send(200, {"name": r["name"], "chat": r["chat"], "list": r["list"],
+                                   "now": r["now"], "count": len(participants(who[0]))})
         if u.path == "/api/admin/list" and self.is_admin():
             room = (parse_qs(u.query).get("room") or [""])[0]
             if not ROOM_RE.match(room):
@@ -189,6 +277,8 @@ class H(BaseHTTPRequestHandler):
             return self.send(429, {"error": "slow down"})
         path = urlparse(self.path).path
         try:
+            if path.startswith("/api/rooms/"):
+                return room_api(self, path)
             if path == "/api/token":
                 return self.h_token()
             if path == "/api/seat":
@@ -212,6 +302,14 @@ class H(BaseHTTPRequestHandler):
         if len(participants(room)) >= MAX_LISTENERS:
             return self.send(409, {"error": "room full"})
         identity = uuid.uuid4().hex
+        if room.startswith("r_"):
+            r, dev = ROOMS.get(room), clean(b.get("device", ""), 64)
+            if not r:
+                return self.send(404, {"error": "room deleted"})
+            if not dev or dev in BANNED:
+                return self.send(403, {"error": "banned"})
+            r["who"][identity], r["used"] = dev, time.time()
+            say(r, name, "is coming")
         self.send(200, {"token": user_token(room, identity, name),
                         "url": PUBLIC_WS_URL, "identity": identity, "seats": SEATS})
 
@@ -260,6 +358,7 @@ class H(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    threading.Thread(target=sweep, daemon=True).start()
     srv = ThreadingHTTPServer((BIND_HOST, int(BIND_PORT)), H)
     print("amber-voice token server on %s:%s" % (BIND_HOST, BIND_PORT), flush=True)
     srv.serve_forever()
