@@ -6,12 +6,23 @@ Endpoints (all JSON, behind Caddy under /api/):
   POST /api/token        {room, name, device}         -> {token, url, identity}
   POST /api/seat         {seat}   (Bearer <token>)    -> {ok, seat}
   POST /api/leave        (Bearer <token>)             -> {ok}
-  POST /api/admin/kick   {room, identity}  (X-Admin-Key)
-  POST /api/admin/unseat {room, identity}  (X-Admin-Key)
+  POST /api/bye          (Bearer <token>)             -> {ok}   ("X left" notice)
+  GET  /api/chat?room=&after=                         -> chat of a video room (no token needed)
+  POST /api/chat         {room, name, text, device}   -> send to a video room (no token needed)
+  POST /api/rooms/create|delete|lock|unlock|check|add|remove|next|chat   (user rooms)
+  GET  /api/admin/check                    (X-Admin-Key)
   GET  /api/admin/list?room=...            (X-Admin-Key)
+  GET  /api/admin/bans                     (X-Admin-Key)
+  POST /api/admin/kick|unseat|ban {room, identity}   (X-Admin-Key)
+  POST /api/admin/banroom {room}           (X-Admin-Key)  ban the room's creator + delete the room
+  POST /api/admin/unban   {device}         (X-Admin-Key)
   GET  /api/health
+
+Admin = whoever sends the right X-Admin-Key. An admin joins with an identity that starts with
+"adm_" (the app shows a crown), can enter every room (locked, full, banned-proof), can kick /
+ban / delete, and always has the permanent "Admin Room" that anybody may enter.
 """
-import base64, hashlib, hmac, json, os, re, sys, threading, time, uuid
+import base64, hashlib, hmac, json, os, re, secrets, sys, threading, time, uuid
 import urllib.request, urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
@@ -21,12 +32,16 @@ API_SECRET = os.environ["LIVEKIT_API_SECRET"]
 LK_INTERNAL = os.environ.get("LIVEKIT_URL_INTERNAL", "http://127.0.0.1:7880").rstrip("/")
 PUBLIC_WS_URL = os.environ["PUBLIC_WS_URL"]
 ADMIN_KEY = os.environ.get("ADMIN_KEY", "")
-SEATS = int(os.environ.get("SEATS", "20"))
+SEATS = int(os.environ.get("SEATS", "10"))
 MAX_LISTENERS = int(os.environ.get("MAX_LISTENERS", "200"))
 BIND_HOST, BIND_PORT = os.environ.get("BIND", "127.0.0.1:8787").split(":")
 RATE_PER_MIN = int(os.environ.get("RATE_PER_MIN", "40"))          # per phone
 RATE_IP_PER_MIN = int(os.environ.get("RATE_IP_PER_MIN", "1000"))  # per IP: high, VPN users share one
 RATE_NOID_PER_MIN = int(os.environ.get("RATE_NOID_PER_MIN", "200"))  # old apps that send no device id
+
+STATE_FILE = os.environ.get("STATE_FILE", "/var/lib/amber-voice/state.json")
+ADMIN_ROOM = "r_admin"
+PASS_TRIES, PASS_WINDOW = 30, 600   # wrong passcodes allowed per room in 10 minutes
 
 ROOM_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 LOCK = threading.Lock()
@@ -145,66 +160,223 @@ def limited(ip, who):
     return _hit(HITS_WHO, "ip:" + ip, RATE_NOID_PER_MIN)
 
 
-# ---------- user rooms ----------
-ROOMS, BANNED = {}, set()
+# ---------- state (rooms, bans) ----------
+ROOMS = {}      # r_xxx -> room dict (user rooms + the admin room)
+CHATS = {}      # video room id -> {"chat", "seq", "used"} (chat of normal video rooms)
+BANNED = {}     # device id -> {"name", "room", "t"}
+WHO = {}        # identity -> {"dev", "name", "room", "t"}   (so an avatar can be banned)
+PASS_FAILS = {}  # room id -> times of wrong passcodes
 IDLE_DELETE = 3600
+STATE_LOCK = threading.Lock()
+_save_warned = False
 
 
 def clean(v, n):
     return re.sub(r"[\x00-\x1f<>]", "", str(v)).strip()[:n]
 
 
-def say(r, name, text):
+def pass_hash(rid, code):
+    return hmac.new(API_SECRET.encode(), f"pass:{rid}:{code}".encode(), hashlib.sha256).hexdigest()
+
+
+def dv_of(dev):
+    return hashlib.sha256(("amber:" + dev).encode()).hexdigest()[:10] if dev else ""
+
+
+def new_room(name, owner, dev):
+    return {"name": name, "owner": owner, "dev": dev, "pass": None, "used": time.time(),
+            "chat": [], "seq": 0, "list": [], "now": 0}
+
+
+def save_state():
+    """Keeps rooms and bans over a restart. Never fatal: the server works without it."""
+    global _save_warned
+    try:
+        with STATE_LOCK:
+            data = {"banned": dict(BANNED),
+                    "rooms": {k: {f: r.get(f) for f in ("name", "owner", "dev", "pass", "list", "now")}
+                              for k, r in list(ROOMS.items())}}
+            os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
+            tmp = STATE_FILE + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(data, f)
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, STATE_FILE)
+    except Exception as e:
+        if not _save_warned:
+            _save_warned = True
+            sys.stderr.write("cannot save state (bans/rooms are lost on restart): %s\n" % e)
+
+
+def load_state():
+    try:
+        with open(STATE_FILE) as f:
+            data = json.load(f)
+        BANNED.update(data.get("banned", {}))
+        for rid, d in data.get("rooms", {}).items():
+            r = new_room(d.get("name", "Room"), d.get("owner", ""), d.get("dev", ""))
+            r["pass"], r["list"], r["now"] = d.get("pass"), d.get("list") or [], d.get("now") or 0
+            ROOMS[rid] = r
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        sys.stderr.write("cannot read state: %s\n" % e)
+    if ADMIN_ROOM not in ROOMS:  # the admin's own room, open to everybody, never deleted
+        ROOMS[ADMIN_ROOM] = new_room("Admin Room \U0001F451", secrets.token_hex(16), "admin")
+    ROOMS[ADMIN_ROOM]["pass"] = None
+    ROOMS[ADMIN_ROOM]["name"] = "Admin Room \U0001F451"
+
+
+def say(r, name, text, sys_=False, adm=False, dv=""):
     r["seq"] += 1
-    r["chat"] = (r["chat"] + [{"id": r["seq"], "name": name, "text": text}])[-100:]
+    m = {"id": r["seq"], "name": name, "text": text}
+    if sys_:
+        m["sys"] = True
+    if adm:
+        m["adm"] = True
+    if dv:
+        m["dv"] = dv
+    r["chat"] = (r["chat"] + [m])[-100:]
+
+
+def chat_store(room, create=False):
+    """Chat storage of any room: user rooms keep it inside ROOMS, video rooms in CHATS."""
+    if room in ROOMS:
+        return ROOMS[room]
+    if room.startswith("r_"):
+        return None
+    st = CHATS.get(room)
+    if st is None and create:
+        if len(CHATS) >= 3000:  # memory guard: drop the least recently used
+            oldest = min(CHATS, key=lambda k: CHATS[k]["used"])
+            CHATS.pop(oldest, None)
+        st = CHATS[room] = {"chat": [], "seq": 0, "used": time.time()}
+    return st
 
 
 def sweep():
     while True:
         time.sleep(60)
+        now = time.time()
         for rid, r in list(ROOMS.items()):
+            if rid == ADMIN_ROOM:
+                continue
             try:
                 if participants(rid):
                     r["used"] = time.time()
                 elif time.time() - r["used"] >= IDLE_DELETE:
                     ROOMS.pop(rid, None)
+                    save_state()
             except Exception:
                 pass  # LiveKit unreachable: keep the room
+        for k in [k for k, v in list(CHATS.items()) if now - v["used"] >= IDLE_DELETE]:
+            CHATS.pop(k, None)
+        for k in [k for k, v in list(WHO.items()) if now - v["t"] > 7 * 3600]:
+            WHO.pop(k, None)
+
+
+def delete_room(rid):
+    try:
+        for p in participants(rid):
+            lk("RemoveParticipant", rid, {"room": rid, "identity": p["identity"]})
+    except Exception:
+        pass
+    ROOMS.pop(rid, None)
+    save_state()
+
+
+def remove_quiet(room, identity):
+    try:
+        lk("RemoveParticipant", room, {"room": room, "identity": identity})
+    except urllib.error.HTTPError as e:
+        if e.code != 404:
+            raise
+
+
+def ban_device(dev, name, room):
+    """Bans a phone for good, removes it from every room it is in and deletes the rooms it made."""
+    BANNED[dev] = {"name": name, "room": room, "t": int(time.time())}
+    for ident, w in list(WHO.items()):
+        if w.get("dev") == dev:
+            try:
+                remove_quiet(w["room"], ident)
+            except Exception:
+                pass
+    for rid, r in list(ROOMS.items()):
+        if rid != ADMIN_ROOM and r.get("dev") == dev:
+            delete_room(rid)
+    save_state()
+
+
+def check_pass(rid, code):
+    """None when the passcode is right (or the room is not locked), else (status, body)."""
+    r = ROOMS.get(rid)
+    if not r or not r.get("pass"):
+        return None
+    now = time.time()
+    fails = [t for t in PASS_FAILS.get(rid, []) if now - t < PASS_WINDOW]
+    PASS_FAILS[rid] = fails
+    if len(fails) >= PASS_TRIES:
+        return 429, {"error": "too many wrong passcodes, try again later", "locked": True}
+    if not code:
+        return 403, {"error": "passcode required", "locked": True}
+    if re.fullmatch(r"\d{4}", code) and hmac.compare_digest(pass_hash(rid, code), r["pass"]):
+        return None
+    fails.append(now)
+    return 403, {"error": "wrong passcode", "locked": True}
+
+
+def is_owner(r, b):
+    given = str(b.get("owner", ""))
+    return bool(given) and hmac.compare_digest(given, r["owner"])
 
 
 def room_api(h, path):
     b = h.body()
+    admin = h.is_admin()
     if path == "/api/rooms/create":
         name, dev = clean(b.get("name", ""), 40), clean(b.get("device", ""), 64)
         if not name or not dev or dev in BANNED:
             return h.send(403, {"error": "not allowed"})
         rid, owner = "r_" + uuid.uuid4().hex[:10], uuid.uuid4().hex
-        ROOMS[rid] = {"name": name, "owner": owner, "used": time.time(), "chat": [],
-                      "seq": 0, "list": [], "now": 0, "who": {}}
+        ROOMS[rid] = new_room(name, owner, dev)
+        save_state()
         return h.send(200, {"room": rid, "owner": owner})
     who = h.caller()
     rid = who[0] if who else str(b.get("room", ""))
     r = ROOMS.get(rid)
     if not r:
         return h.send(404, {"error": "room deleted"})
-    admin = h.is_admin()
-    boss = admin or hmac.compare_digest(str(b.get("owner", "")), r["owner"])
-    if path == "/api/rooms/delete" and boss:
-        for p in participants(rid):
-            lk("RemoveParticipant", rid, {"room": rid, "identity": p["identity"]})
-        ROOMS.pop(rid, None)
-    elif path == "/api/rooms/ban" and admin:
-        identity = str(b.get("identity", ""))
-        if identity not in r["who"]:
-            return h.send(404, {"error": "unknown user"})
-        BANNED.add(r["who"][identity])
-        lk("RemoveParticipant", rid, {"room": rid, "identity": identity})
+    boss = admin or is_owner(r, b)
+    changed = True
+    if path == "/api/rooms/check":
+        changed = False
+        bad = None if (boss or not r.get("pass")) else check_pass(rid, str(b.get("passcode", "")))
+        if bad:
+            return h.send(*bad)
+    elif path == "/api/rooms/delete" and boss:
+        if rid == ADMIN_ROOM:
+            return h.send(409, {"error": "the admin room cannot be deleted"})
+        delete_room(rid)
+    elif path == "/api/rooms/ban" and admin:  # old app: same as /api/admin/ban
+        return h.admin_ban(str(b.get("identity", "")), rid)
+    elif path == "/api/rooms/lock" and boss:
+        code = str(b.get("passcode", ""))
+        if rid == ADMIN_ROOM:
+            return h.send(400, {"error": "the admin room is always open"})
+        if not re.fullmatch(r"\d{4}", code):
+            return h.send(400, {"error": "passcode must be 4 numbers"})
+        r["pass"] = pass_hash(rid, code)
+        PASS_FAILS.pop(rid, None)
+    elif path == "/api/rooms/unlock" and boss:
+        r["pass"] = None
     elif path == "/api/rooms/chat" and who:
+        changed = False
         me = next((p for p in participants(rid) if p.get("identity") == who[1]), None)
         text = clean(b.get("text", ""), 300)
         if not me or not text:
             return h.send(403, {"error": "cannot chat"})
-        say(r, me.get("name", "Guest"), text)
+        say(r, me.get("name", "Guest"), text, adm=who[1].startswith("adm_"))
     elif path == "/api/rooms/add" and boss:
         url, title = clean(b.get("url", ""), 300), clean(b.get("title", ""), 150)
         if not url.startswith("https://"):
@@ -220,6 +392,8 @@ def room_api(h, path):
         r["now"] = (r["now"] + 1) % max(1, len(r["list"]))
     else:
         return h.send(403, {"error": "forbidden"})
+    if changed and path != "/api/rooms/delete":
+        save_state()
     h.send(200, {"ok": True})
 
 
@@ -275,15 +449,24 @@ class H(BaseHTTPRequestHandler):
         if u.path == "/api/health":
             return self.send(200, {"ok": True, "seats": SEATS})
         if u.path == "/api/rooms":
-            return self.send(200, {"rooms": [{"room": k, "name": r["name"]}
-                                             for k, r in list(ROOMS.items())]})
+            rooms = [{"room": k, "name": r["name"], "locked": bool(r.get("pass")),
+                      "admin": k == ADMIN_ROOM} for k, r in list(ROOMS.items())]
+            rooms.sort(key=lambda x: not x["admin"])  # the admin room is always first
+            return self.send(200, {"rooms": rooms})
+        if u.path == "/api/chat":
+            return self.h_chat_get(parse_qs(u.query))
         if u.path == "/api/rooms/state":
             who = self.caller()
             r = ROOMS.get(who[0]) if who else None
             if not r:
                 return self.send(404, {"error": "room deleted"})
             return self.send(200, {"name": r["name"], "chat": r["chat"], "list": r["list"],
-                                   "now": r["now"], "count": len(participants(who[0]))})
+                                   "now": r["now"], "count": len(participants(who[0])),
+                                   "locked": bool(r.get("pass"))})
+        if u.path == "/api/admin/check" and self.is_admin():
+            return self.send(200, {"ok": True})
+        if u.path == "/api/admin/bans" and self.is_admin():
+            return self.send(200, {"banned": [dict(v, device=k) for k, v in list(BANNED.items())]})
         if u.path == "/api/admin/list" and self.is_admin():
             room = (parse_qs(u.query).get("room") or [""])[0]
             if not ROOM_RE.match(room):
@@ -293,7 +476,8 @@ class H(BaseHTTPRequestHandler):
             except Exception as e:
                 return self.send(502, {"error": str(e)})
             return self.send(200, {"participants": [
-                {"identity": p.get("identity"), "name": p.get("name"), "seat": seat_of(p)} for p in ps]})
+                {"identity": p.get("identity"), "name": p.get("name"), "seat": seat_of(p),
+                 "admin": str(p.get("identity", "")).startswith("adm_")} for p in ps]})
         self.send(404, {"error": "not found"})
 
     def do_POST(self):
@@ -309,7 +493,12 @@ class H(BaseHTTPRequestHandler):
                 return self.h_seat()
             if path == "/api/leave":
                 return self.h_leave()
-            if path in ("/api/admin/kick", "/api/admin/unseat"):
+            if path == "/api/bye":
+                return self.h_bye()
+            if path == "/api/chat":
+                return self.h_chat_post()
+            if path in ("/api/admin/kick", "/api/admin/unseat", "/api/admin/ban",
+                        "/api/admin/banroom", "/api/admin/unban"):
                 return self.h_admin(path.rsplit("/", 1)[1])
         except urllib.error.URLError as e:
             return self.send(502, {"error": "livekit unreachable: %s" % e})
@@ -320,22 +509,91 @@ class H(BaseHTTPRequestHandler):
     def h_token(self):
         b = self.body()
         room = str(b.get("room", ""))
-        name = re.sub(r"[\x00-\x1f<>]", "", str(b.get("name", "")).strip())[:24] or "Guest"
+        admin = self.is_admin()
+        name = re.sub(r"[\x00-\x1f<>]", "", str(b.get("name", "")).strip())[:24] or ("Admin" if admin else "Guest")
         if not ROOM_RE.match(room):
             return self.send(400, {"error": "bad room"})
-        if len(participants(room)) >= MAX_LISTENERS:
-            return self.send(409, {"error": "room full"})
-        identity = uuid.uuid4().hex
+        dev = clean(b.get("device") or self.headers.get("X-Device", ""), 64)
+        if not admin:
+            if dev and dev in BANNED:
+                return self.send(403, {"error": "banned"})
+            if len(participants(room)) >= MAX_LISTENERS:
+                return self.send(409, {"error": "room full"})
+        # an admin identity always starts with adm_ (the app shows a crown); nobody else can get one
+        identity = ("adm_" if admin else "") + uuid.uuid4().hex
         if room.startswith("r_"):
-            r, dev = ROOMS.get(room), clean(b.get("device", ""), 64)
+            r = ROOMS.get(room)
             if not r:
                 return self.send(404, {"error": "room deleted"})
-            if not dev or dev in BANNED:
-                return self.send(403, {"error": "banned"})
-            r["who"][identity], r["used"] = dev, time.time()
-            say(r, name, "is coming")
+            if not admin:
+                if not dev:
+                    return self.send(403, {"error": "banned"})
+                if r.get("pass") and not is_owner(r, b):
+                    bad = check_pass(room, str(b.get("passcode", "")))
+                    if bad:
+                        return self.send(*bad)
+            r["used"] = time.time()
+        else:
+            r = chat_store(room, create=True)
+            r["used"] = time.time()
+        WHO[identity] = {"dev": dev, "name": name, "room": room, "t": time.time()}
+        say(r, name, "joined", sys_=True, adm=admin)
         self.send(200, {"token": user_token(room, identity, name),
                         "url": PUBLIC_WS_URL, "identity": identity, "seats": SEATS})
+
+    # ----- chat of video rooms: works without joining the voice room -----
+    def h_chat_get(self, q):
+        room = (q.get("room") or [""])[0]
+        if not ROOM_RE.match(room) or room.startswith("r_"):
+            return self.send(400, {"error": "bad room"})
+        try:
+            after = int((q.get("after") or ["0"])[0])
+        except ValueError:
+            after = 0
+        me = dv_of(clean(self.headers.get("X-Device", ""), 64))
+        st = CHATS.get(room)
+        if not st:
+            return self.send(200, {"chat": [], "seq": 0, "reset": after > 0})
+        reset = after > st["seq"]  # the server restarted: start over
+        if reset:
+            after = 0
+        items = []
+        for m in st["chat"]:
+            if m["id"] > after:
+                o = {k: v for k, v in m.items() if k != "dv"}
+                o["me"] = bool(me) and m.get("dv") == me
+                items.append(o)
+        self.send(200, {"chat": items, "seq": st["seq"], "reset": reset})
+
+    def h_chat_post(self):
+        b = self.body()
+        room = str(b.get("room", ""))
+        if not ROOM_RE.match(room) or room.startswith("r_"):
+            return self.send(400, {"error": "bad room"})
+        dev = clean(b.get("device") or self.headers.get("X-Device", ""), 64)
+        if not dev:
+            return self.send(400, {"error": "device id required"})
+        if dev in BANNED:
+            return self.send(403, {"error": "banned"})
+        text = clean(b.get("text", ""), 300)
+        if not text:
+            return self.send(400, {"error": "empty message"})
+        admin = self.is_admin()
+        name = clean(b.get("name", ""), 24) or ("Admin" if admin else "Guest")
+        st = chat_store(room, create=True)
+        st["used"] = time.time()
+        say(st, name, text, adm=admin, dv=dv_of(dev))
+        self.send(200, {"ok": True})
+
+    def h_bye(self):
+        auth = self.headers.get("Authorization", "")
+        data = jwt_decode(auth[7:]) if auth.startswith("Bearer ") else None
+        if not data:
+            return self.send(401, {"error": "bad token"})
+        st = chat_store(data["video"]["room"], create=True)
+        if st:
+            say(st, data.get("name") or "Guest", "left", sys_=True, adm=str(data["sub"]).startswith("adm_"))
+        self.send(200, {"ok": True})
 
     def h_seat(self):
         who = self.caller()
@@ -367,21 +625,50 @@ class H(BaseHTTPRequestHandler):
             set_seat(room, identity, 0)
         self.send(200, {"ok": True})
 
+    def admin_ban(self, identity, room):
+        w = WHO.get(identity)
+        if identity.startswith("adm_"):
+            return self.send(400, {"error": "cannot ban an admin"})
+        if not w or not w.get("dev"):
+            return self.send(404, {"error": "unknown user (no device id)"})
+        ban_device(w["dev"], w.get("name", ""), room)
+        self.send(200, {"ok": True})
+
     def h_admin(self, action):
         if not self.is_admin():
             return self.send(403, {"error": "forbidden"})
         b = self.body()
         room, identity = str(b.get("room", "")), str(b.get("identity", ""))
-        if not ROOM_RE.match(room) or not identity:
+        if action == "unban":
+            BANNED.pop(clean(b.get("device", ""), 64), None)
+            save_state()
+            return self.send(200, {"ok": True})
+        if not ROOM_RE.match(room):
+            return self.send(400, {"error": "bad request"})
+        if action == "banroom":
+            r = ROOMS.get(room)
+            if not r or room == ADMIN_ROOM:
+                return self.send(404, {"error": "no such room"})
+            if not r.get("dev"):
+                return self.send(404, {"error": "creator unknown (old room): just delete it"})
+            ban_device(r["dev"], r["name"], room)
+            ROOMS.pop(room, None)  # in case ban_device left it
+            save_state()
+            return self.send(200, {"ok": True})
+        if not identity:
             return self.send(400, {"error": "bad request"})
         if action == "kick":
-            lk("RemoveParticipant", room, {"room": room, "identity": identity})
+            remove_quiet(room, identity)
+        elif action == "ban":
+            return self.admin_ban(identity, room)
         else:
             set_seat(room, identity, 0)
         self.send(200, {"ok": True})
 
 
 if __name__ == "__main__":
+    load_state()
+    save_state()
     threading.Thread(target=sweep, daemon=True).start()
     srv = ThreadingHTTPServer((BIND_HOST, int(BIND_PORT)), H)
     print("amber-voice token server on %s:%s" % (BIND_HOST, BIND_PORT), flush=True)

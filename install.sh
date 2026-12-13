@@ -113,7 +113,7 @@ LIVEKIT_API_SECRET=$LIVEKIT_API_SECRET
 LIVEKIT_URL_INTERNAL=http://127.0.0.1:7880
 PUBLIC_WS_URL=wss://$DOMAIN
 ADMIN_KEY=$ADMIN_KEY
-SEATS=20
+SEATS=10
 MAX_LISTENERS=200
 BIND=127.0.0.1:8787
 ENV
@@ -159,6 +159,8 @@ NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
+# keeps rooms and bans over a restart: /var/lib/amber-voice
+StateDirectory=amber-voice
 
 [Install]
 WantedBy=multi-user.target
@@ -215,7 +217,7 @@ cat <<OUT
 
   Check it:   curl https://$DOMAIN/api/health
   Logs:       journalctl -u amber-voice -f      |   docker logs -f amber-livekit
-  Moderation: see README.md  (kick / take a user off a seat)
+  Admin: in the app long-press the "Rooms" title and type the Admin key. See README.md
   Remove:     sudo bash install.sh --uninstall
 
 OUT
