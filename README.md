@@ -27,6 +27,20 @@ Check: `curl https://<domain>/api/health`
 
 Room name = video id, so everybody watching the same video is in the same room.
 
+## Admin key
+
+- The installer prints it at the end and saves it in `/etc/amber-voice/env` (`ADMIN_KEY=`).
+- See it again: `sudo grep ADMIN_KEY /etc/amber-voice/env`
+- It is **only for you** on the VPS (the `curl` commands below). **Never put it in the app**
+  or in GitHub: anyone who gets the APK could read it and kick people.
+- Change it: edit `ADMIN_KEY` in `/etc/amber-voice/env`, then `sudo systemctl restart amber-voice`.
+- `LIVEKIT_API_SECRET` in the same file is secret too. Do not put it in the app.
+
+## Room names
+
+Room = `s<service>_<video id>`. For a normal YouTube video the service is `0`,
+so `https://www.youtube.com/watch?v=dQw4w9WgXcQ` is the room `s0_dQw4w9WgXcQ`.
+
 ## Moderation
 
 ```bash
