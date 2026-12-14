@@ -213,6 +213,10 @@ STATS["ring"] = 0           # calls started since the server started
 DIRTY = {"v": False}
 SUP_MAX_MSGS, SUP_MAX_THREADS, SUP_KEEP_DAYS, GC_MAX_MSGS = 200, 3000, 60, 300
 IDLE_DELETE = 3600
+# Empty room = nobody in the voice room. After this many seconds empty, the room and ALL its
+# messages are deleted (the Admin Room stays, but its chat is wiped). Short grace so a phone that
+# drops its connection for a moment can come back.
+EMPTY_GRACE = int(os.environ.get("EMPTY_GRACE", "60"))
 STATE_LOCK = threading.Lock()
 _save_warned = False
 
@@ -406,21 +410,37 @@ def kick_call_room(dev):
 
 def sweep():
     while True:
-        time.sleep(60)
+        time.sleep(20)
         now = time.time()
         for rid, r in list(ROOMS.items()):
-            if rid == ADMIN_ROOM:
-                continue
             try:
+                if now - r.get("used", now) < EMPTY_GRACE:
+                    continue
                 if participants(rid):
                     r["used"] = time.time()
-                elif time.time() - r["used"] >= IDLE_DELETE:
-                    ROOMS.pop(rid, None)
-                    save_state()
+                    continue
+                # empty for longer than the grace time
+                if rid == ADMIN_ROOM:
+                    if r["chat"]:
+                        r["chat"] = []   # wipe the Admin Room chat; the room itself stays
+                    continue
+                ROOMS.pop(rid, None)     # the room and its messages are gone
+                PASS_FAILS.pop(rid, None)
+                for k in [k for k, v in list(WHO.items()) if v.get("room") == rid]:
+                    WHO.pop(k, None)
+                save_state()
             except Exception:
                 pass  # LiveKit unreachable: keep the room
-        for k in [k for k, v in list(CHATS.items()) if now - v["used"] >= IDLE_DELETE]:
-            CHATS.pop(k, None)
+        for k, v in list(CHATS.items()):  # chats of video rooms
+            try:
+                if now - v["used"] < EMPTY_GRACE:
+                    continue
+                if participants(k):
+                    v["used"] = time.time()
+                else:
+                    CHATS.pop(k, None)
+            except Exception:
+                pass
         for k in [k for k, v in list(WHO.items()) if now - v["t"] > 7 * 3600]:
             WHO.pop(k, None)
         with SUP_LOCK:
@@ -436,6 +456,7 @@ def delete_room(rid):
     except Exception:
         pass
     ROOMS.pop(rid, None)
+    PASS_FAILS.pop(rid, None)
     save_state()
 
 
