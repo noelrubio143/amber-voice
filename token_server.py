@@ -27,6 +27,7 @@ Endpoints (all JSON, behind Caddy under /api/):
   POST /api/support/clear | /api/gc/clear  (X-Admin-Key)  delete all chats
   POST /api/gc/send        {device, name, text}        write in the group chat
   GET  /api/gc/msgs?after=                             read the group chat
+  GET  /api/admin/gc/online                (X-Admin-Key)  who's online in the group chat right now
   POST /api/gc/delete {id} | /api/gc/ban {id}  (X-Admin-Key)
   --- long-poll alerts (the apps wait here and get woken when something new arrives) ---
   GET  /api/notify/admin?csup=&gc=&wait=   (X-Admin-Key)  new customer chat / GC message
@@ -202,6 +203,8 @@ WHO = {}        # identity -> {"dev", "name", "room", "t"}   (so an avatar can b
 PASS_FAILS = {}  # room id -> times of wrong passcodes
 SUPPORT = {}    # device id -> {"name","msgs","seq","unread","t"}   (customer <-> owner chat)
 GC = {"msgs": [], "seq": 0, "rev": 0}   # group chat; rev changes when something is deleted
+GC_ONLINE = {}  # device id -> {"name", "t"}  last time that device checked the group chat
+GC_ONLINE_SECS = 90  # a device not seen in this long is counted as offline
 SUP_LOCK = threading.Lock()
 EVT = threading.Condition()          # woken on every new chat message (long-poll alerts)
 STATS = {"csup": 0, "waiters": 0}    # csup = customer messages since the server started
@@ -669,6 +672,12 @@ class H(BaseHTTPRequestHandler):
             return self.send(200, {"ok": True})
         if u.path == "/api/admin/bans" and self.is_admin():
             return self.send(200, {"banned": [dict(v, device=k) for k, v in list(BANNED.items())]})
+        if u.path == "/api/admin/gc/online" and self.is_admin():
+            now = time.time()
+            rows = [{"device": d, "name": v.get("name") or "", "seconds_ago": int(now - v["t"])}
+                    for d, v in list(GC_ONLINE.items()) if now - v["t"] <= GC_ONLINE_SECS]
+            rows.sort(key=lambda r: r["seconds_ago"])
+            return self.send(200, {"count": len(rows), "online": rows})
         if u.path == "/api/admin/online" and self.is_admin():
             out = []
             total = 0
@@ -831,6 +840,8 @@ class H(BaseHTTPRequestHandler):
         dev = self.dev_header()
         if not admin and not dev:
             return self.send(400, {"error": "no device"})
+        if not admin and dev:
+            GC_ONLINE[dev] = {"name": GC_ONLINE.get(dev, {}).get("name", ""), "t": time.time()}
         known = (num("csup"), num("gc"), num("ring"), num("rc")) if admin else (num("sup"), num("gc"))
         me = dv_of(dev)
 
@@ -889,7 +900,10 @@ class H(BaseHTTPRequestHandler):
             return have is not None and have != str(rev)
 
         if u.path == "/api/gc/msgs":
-            me = dv_of(self.dev_header())
+            dev = self.dev_header()
+            if dev:
+                GC_ONLINE[dev] = {"name": GC_ONLINE.get(dev, {}).get("name", ""), "t": time.time()}
+            me = dv_of(dev)
             with SUP_LOCK:
                 reset = after > GC["seq"] or stale(GC["rev"])
                 msgs = msgs_after(GC["msgs"], 0 if reset else after)
@@ -970,6 +984,8 @@ class H(BaseHTTPRequestHandler):
                 if admin or staff:
                     m["adm"] = True
                 GC["msgs"] = (GC["msgs"] + [m])[-GC_MAX_MSGS:]
+            if dev and not admin:
+                GC_ONLINE[dev] = {"name": name, "t": time.time()}
             save_soon()
             bump()
             return self.send(200, {"ok": True})
