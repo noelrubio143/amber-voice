@@ -669,6 +669,28 @@ class H(BaseHTTPRequestHandler):
             return self.send(200, {"ok": True})
         if u.path == "/api/admin/bans" and self.is_admin():
             return self.send(200, {"banned": [dict(v, device=k) for k, v in list(BANNED.items())]})
+        if u.path == "/api/admin/online" and self.is_admin():
+            out = []
+            total = 0
+            for rid, r in list(ROOMS.items()):
+                try:
+                    ps = participants(rid)
+                except Exception:
+                    ps = []
+                if not ps:
+                    continue
+                total += len(ps)
+                out.append({
+                    "room": rid, "name": r["name"], "count": len(ps),
+                    "participants": [
+                        {"identity": p.get("identity"), "name": p.get("name"),
+                         "seat": seat_of(p),
+                         "admin": str(p.get("identity", "")).startswith("adm_")}
+                        for p in ps
+                    ],
+                })
+            out.sort(key=lambda x: -x["count"])
+            return self.send(200, {"total": total, "rooms": out})
         if u.path == "/api/admin/list" and self.is_admin():
             room = (parse_qs(u.query).get("room") or [""])[0]
             if not ROOM_RE.match(room):
