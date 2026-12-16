@@ -46,6 +46,7 @@ Admin = whoever sends the right X-Admin-Key. An admin joins with an identity tha
 "adm_" (the app shows a crown), can enter every room (locked, full, banned-proof), can kick /
 ban / delete, and always has the permanent "Admin Room" that anybody may enter.
 """
+import messenger
 import base64, hashlib, hmac, json, os, re, secrets, sys, threading, time, uuid
 import urllib.request, urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -633,6 +634,8 @@ class H(BaseHTTPRequestHandler):
         return self.is_admin() or self.staff_name() is not None
 
     def do_GET(self):
+        if self.path.startswith("/api/m/"):
+            return messenger.handle(self, "GET", call_token, PUBLIC_WS_URL)
         u = urlparse(self.path)
         if u.path == "/api/health":
             return self.send(200, {"ok": True, "seats": SEATS})
@@ -680,6 +683,8 @@ class H(BaseHTTPRequestHandler):
         self.send(404, {"error": "not found"})
 
     def do_POST(self):
+        if self.path.startswith("/api/m/"):
+            return messenger.handle(self, "POST", call_token, PUBLIC_WS_URL)
         if limited(self.ip(), self.who_key()):
             return self.send(429, {"error": "slow down"})
         path = urlparse(self.path).path

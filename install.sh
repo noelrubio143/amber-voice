@@ -145,6 +145,11 @@ else
   chmod 755 "$APP_DIR/token_server.py"
 fi
 
+for f in messenger.py chat.html; do
+  if [ -n "$SELF_DIR" ] && [ -f "$SELF_DIR/$f" ]; then install -m 644 "$SELF_DIR/$f" "$APP_DIR/$f"
+  else curl -fsSL "$REPO_RAW/$f" -o "$APP_DIR/$f"; chmod 644 "$APP_DIR/$f"; fi
+done
+
 cat > /etc/systemd/system/amber-voice.service <<UNIT
 [Unit]
 Description=AMBER voice token/seat server

@@ -1,0 +1,81 @@
+<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AMBER Chat</title>
+<style>
+body{margin:0;font-family:sans-serif;background:#111;color:#eee;display:flex;flex-direction:column;height:100dvh}
+header,form,#call{display:flex;gap:8px;padding:10px;align-items:center;background:#1c1c1c}
+b{flex:1}button{background:#ffb300;border:0;border-radius:8px;padding:10px 14px;font-weight:bold}
+input{flex:1;padding:10px;border-radius:8px;border:0}main{flex:1;overflow:auto;padding:10px}
+.u{padding:14px;border-bottom:1px solid #333}.m{margin:6px 0;display:flex}.m span{background:#333;padding:8px 12px;border-radius:14px;max-width:75%;overflow-wrap:anywhere}
+.me{justify-content:flex-end}.me span{background:#ffb300;color:#000}[hidden]{display:none!important}
+</style>
+<header><button id="back" hidden>‹</button><b id="title">AMBER Chat</b><button id="add" hidden>➕</button><button id="out" hidden>🚪</button><button id="dial" hidden>📞</button></header>
+<div id="call" hidden><b id="st"></b><button id="ans">Sagutin</button><button id="end">Ibaba</button></div>
+<main id="list"></main>
+<form id="f" hidden><input id="t" maxlength="500" placeholder="Mensahe"><button>Send</button></form>
+<script src="https://cdn.jsdelivr.net/npm/livekit-client@2.5.7/dist/livekit-client.umd.min.js"></script>
+<script>
+const $=id=>document.getElementById(id);
+let key=localStorage.key_,me=localStorage.name_,peer=null,users=[],msgs=[],last=0,room=null,joining=false,call=null,groups=[],ver=null,gin=null,roomId=null,skip={},snap="";
+async function api(p,body){
+  const r=await fetch('/api/m/'+p,{method:body?'POST':'GET',headers:{'X-Key':key||''},body:body&&JSON.stringify(body)});
+  const j=await r.json(); if(!r.ok){const e=Error(j.error);e.code=r.status;throw e} return j}
+const act=(p,b)=>api(p,b||{}).then(sync).catch(e=>alert(e.message));
+async function signup(){
+  while(!key){const n=prompt('Pangalan mo:'); if(n===null)return;
+    try{const j=await api('join',{name:n});key=localStorage.key_=j.key;me=localStorage.name_=j.name}catch(e){alert(e.message)}}}
+function el(cls,text){const d=document.createElement('div');d.className=cls;const s=document.createElement('span');s.textContent=text;d.append(s);return d}
+const isG=p=>!!p&&p[0]==='#', gname=id=>(groups.find(g=>g.id===id)||{}).name||'GC';
+function row(text,fn){const d=el('u',text);d.onclick=fn;$('list').append(d)}
+function draw(){
+  const g=isG(peer);
+  $('title').textContent=peer?(g?gname(peer)+' ('+(groups.find(x=>x.id===peer)||{}).count+')':peer):me+' · '+users.filter(u=>u.online).length+' online';
+  $('back').hidden=$('dial').hidden=$('f').hidden=!peer;$('add').hidden=$('out').hidden=!g;
+  const L=$('list');L.textContent='';
+  if(peer){msgs.filter(m=>g?m.to===peer:(m.from===peer&&m.to===me)||(m.from===me&&m.to===peer))
+      .forEach(m=>L.append(el(m.from===me?'m me':'m',g&&m.from!==me?m.from+': '+m.text:m.text)));L.scrollTop=L.scrollHeight;return}
+  row('➕ Gumawa ng GC',()=>{const n=prompt('Pangalan ng GC:');if(n)act('group',{name:n})});
+  row('✏️ Palitan ang pangalan',()=>{const n=prompt('Bagong pangalan:',me);if(n)act('rename',{name:n})});
+  groups.forEach(x=>row('👥 '+x.name+(x.call?' 📞':''),()=>{peer=x.id;draw()}));
+  [...users].sort((a,b)=>b.online-a.online).forEach(u=>row((u.online?'🟢 ':'⚪ ')+u.name,()=>{peer=u.name;draw()}))}
+function hang(){if(room){room.disconnect();room=null;roomId=null}document.querySelectorAll('audio').forEach(a=>a.remove())}
+async function voice(){
+  const live=call&&call.status==='active';
+  if(live)gin=null;
+  groups.forEach(g=>{if(!g.call)delete skip[g.id]});
+  const inv=!call&&!gin&&groups.find(g=>g.call&&!skip[g.id]);
+  $('call').hidden=!(call||gin||inv);
+  const ringing=call&&!live, incoming=ringing&&call.to===me;
+  if(call){const o=call.from===me?call.to:call.from;$('st').textContent=(incoming?'Tumatawag si ':ringing?'Tinatawagan si ':'Kausap si ')+o}
+  else if(gin)$('st').textContent='Group call: '+gname(gin);
+  else if(inv)$('st').textContent='May group call sa '+inv.name;
+  $('ans').hidden=!(incoming||inv);$('ans').textContent=inv?'Sumali':'Sagutin';
+  $('ans').onclick=()=>{if(inv){gin=inv.id;voice()}else act('answer')};
+  $('end').onclick=()=>{if(call)act('end');else if(gin){skip[gin]=1;gin=null;hang()}else if(inv)skip[inv.id]=1;voice()};
+  const want=live?call.id:gin;
+  if(room&&roomId!==want)hang();
+  if(want&&!room&&!joining){joining=true;
+    try{const j=await api(live?'token':'gtoken',live?{}:{to:want});const r=new LivekitClient.Room();
+      r.on('trackSubscribed',t=>document.body.append(t.attach()));
+      r.on('trackUnsubscribed',t=>t.detach().forEach(x=>x.remove()));
+      await r.connect(j.url,j.token);room=r;roomId=want;await r.localParticipant.setMicrophoneEnabled(true)}
+    catch(e){alert('Hindi makakonekta: '+e.message);if(live)act('end');else gin=null}
+    joining=false}}
+let busy=false;
+async function sync(){
+  if(!key||busy)return;busy=true;
+  try{const j=await api('sync?after='+last+(gin?'&gc='+encodeURIComponent(gin):''));
+    if(ver!==null&&ver!==j.ver){ver=j.ver;msgs=[];last=0;peer=null;snap='';busy=false;return sync()}
+    ver=j.ver;me=localStorage.name_=j.me;
+    const now=JSON.stringify([j.users,j.groups,j.me]),changed=j.msgs.length||now!==snap;snap=now;
+    users=j.users;groups=j.groups;msgs.push(...j.msgs);if(j.msgs.length)last=j.msgs.at(-1).id;
+    if(j.call&&j.call.status==='ringing'&&j.call.to===me&&navigator.vibrate)navigator.vibrate(600);
+    call=j.call;if(changed)draw();voice()}
+  catch(e){if(e.code===401){localStorage.clear();key=null;signup()}}
+  busy=false}
+$('back').onclick=()=>{peer=null;draw()};
+$('dial').onclick=()=>{if(isG(peer)){delete skip[peer];gin=peer;voice()}else act('call',{to:peer})};
+$('add').onclick=()=>{const n=prompt('Pangalan ng idadagdag:');if(n)act('add',{to:peer,who:n})};
+$('out').onclick=()=>{if(confirm('Umalis sa GC?')){if(gin===peer){gin=null;hang()}act('leave',{to:peer});peer=null}};
+$('f').onsubmit=e=>{e.preventDefault();const text=$('t').value.trim();if(text){$('t').value='';act('send',{to:peer,text})}};
+signup().then(()=>{draw();sync();setInterval(sync,2000)});
+</script>
