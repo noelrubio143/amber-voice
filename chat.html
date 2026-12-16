@@ -84,14 +84,14 @@ function bubble(m,g){const mine=m.from===me;const d=mk('div','m'+(mine?' me':'')
   d.append(mk('span','b',m.text));
   if(!seen.has(m.id)){d.classList.add('pop');seen.add(m.id)}
   return d}
-function row(a,title,sub,fn,badge){const d=mk('div','u'+(fresh?' in':''));
+function row(a,title,sub,fn,badge,lp){const d=mk('div','u'+(fresh?' in':''));
   if(fresh)d.style.animationDelay=(idx++*35)+'ms';
   const t=mk('div','tx');t.append(mk('b','',title),mk('small','',sub));d.append(a,t);
   if(badge)d.append(mk('div','badge',badge));
-  d.onclick=fn;$('list').append(d)}
+  d.onclick=fn;if(lp)hold(d,lp);$('list').append(d)}
 function draw(){
   const g=isG(peer);
-  $('title').textContent=peer?(g?gname(peer)+' ('+(groups.find(x=>x.id===peer)||{}).count+')':peer):me+' · '+users.filter(u=>u.online).length+' online';
+  $('title').textContent=peer?(g?gname(peer)+' ('+(groups.find(x=>x.id===peer)||{}).count+')':peer):me+' · '+users.filter(u=>u.online).length+' online'+(localStorage.admin_?' 👑':'');
   $('back').hidden=$('dial').hidden=$('f').hidden=!peer;$('add').hidden=$('out').hidden=!g;
   const L=$('list');L.textContent='';
   const k=peer||'';fresh=k!==vk;vk=k;idx=0;
@@ -102,7 +102,30 @@ function draw(){
   row(avatar('','✏️'),'Palitan ang pangalan',me,()=>{const n=prompt('Bagong pangalan:',me);if(n)act('rename',{name:n})});
   groups.forEach(x=>row(avatar('','👥'),x.name,x.count!=null?x.count+' miyembro':'Group chat',()=>{peer=x.id;draw()},x.call?'📞':''));
   [...users].sort((a,b)=>b.online-a.online).forEach(u=>{const a=avatar(u.name);a.append(mk('span','dot'+(u.online?' on':'')));
-    row(a,u.name,u.online?'Online ngayon':'Offline',()=>{peer=u.name;draw()})})}
+    row(a,u.name,u.online?'Online ngayon':'Offline',()=>{peer=u.name;draw()},'',()=>adminDelete(u.name))})}
+function hold(d,fn){let t=null,fired=false,x=0,y=0;
+  const stop=()=>{clearTimeout(t);t=null};
+  d.addEventListener('touchstart',e=>{fired=false;x=e.touches[0].clientX;y=e.touches[0].clientY;
+    t=setTimeout(()=>{fired=true;t=null;if(navigator.vibrate)navigator.vibrate(30);fn()},600)},{passive:true});
+  d.addEventListener('touchmove',e=>{if(t&&(Math.abs(e.touches[0].clientX-x)>10||Math.abs(e.touches[0].clientY-y)>10))stop()},{passive:true});
+  d.addEventListener('touchend',stop);d.addEventListener('touchcancel',stop);
+  d.addEventListener('click',e=>{if(fired){e.stopImmediatePropagation();e.preventDefault();fired=false}},true);
+  d.addEventListener('contextmenu',e=>e.preventDefault())}
+async function adminCall(p,k,body){
+  const r=await fetch('/api/m/'+p,{method:body?'POST':'GET',headers:{'X-Admin-Key':k},body:body&&JSON.stringify(body)});
+  let j={};try{j=await r.json()}catch(_){}
+  if(!r.ok){if(r.status===403)localStorage.removeItem('admin_');throw Error(j.error||'May mali')}return j}
+async function adminDelete(name){
+  let k=localStorage.admin_||'';
+  if(!k){k=(prompt('Admin secret:')||'').trim();if(!k)return}
+  if(!confirm('I-delete si '+name+'? Mabubura rin ang mga mensahe niya.')){return}
+  try{await adminCall('admin/delete',k,{name});localStorage.admin_=k;draw();sync()}
+  catch(e){alert(e.message);draw()}}
+async function adminToggle(){
+  if(localStorage.admin_){if(confirm('Patayin ang admin mode?')){localStorage.removeItem('admin_');draw()}return}
+  const k=(prompt('Admin secret:')||'').trim();if(!k)return;
+  try{await adminCall('admin/check',k);localStorage.admin_=k;draw();alert('Admin mode ON 👑\nPindutin nang matagal ang pangalan para i-delete.')}
+  catch(e){alert(e.message)}}
 function hang(){if(room){room.disconnect();room=null;roomId=null}document.querySelectorAll('audio').forEach(a=>a.remove())}
 async function voice(){
   const live=call&&call.status==='active';
@@ -136,9 +159,10 @@ async function sync(){
     users=j.users;groups=j.groups;msgs.push(...j.msgs);if(j.msgs.length)last=j.msgs.at(-1).id;
     if(j.call&&j.call.status==='ringing'&&j.call.to===me&&navigator.vibrate)navigator.vibrate(600);
     call=j.call;if(changed)draw();voice()}
-  catch(e){if(e.code===401){localStorage.clear();key=null;signup()}}
+  catch(e){if(e.code===401){localStorage.removeItem('key_');localStorage.removeItem('name_');key=null;signup()}}
   busy=false}
 $('back').onclick=()=>{peer=null;draw()};
+hold($('title'),adminToggle);
 $('dial').onclick=()=>{if(isG(peer)){delete skip[peer];gin=peer;voice()}else act('call',{to:peer})};
 $('add').onclick=()=>{const n=prompt('Pangalan ng idadagdag:');if(n)act('add',{to:peer,who:n})};
 $('out').onclick=()=>{if(confirm('Umalis sa GC?')){if(gin===peer){gin=null;hang()}act('leave',{to:peer});peer=null}};

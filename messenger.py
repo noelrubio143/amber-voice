@@ -1,12 +1,13 @@
 """AMBER messenger: name sign-up, 1:1 chat and voice calls under /api/m/."""
-import json, os, secrets, threading, time
+import hmac, json, os, secrets, threading, time
 from urllib.parse import urlparse, parse_qs
 
 FILE = os.environ.get("MSG_FILE", "/var/lib/amber-voice/messenger.json")
 HERE = os.path.dirname(os.path.abspath(__file__))
 LOCK = threading.Lock()
 DB = {"users": {}, "msgs": [], "seq": 0, "groups": {}, "ver": 0}   # users: key -> {name}
-SEEN, CALLS, SIGNUPS = {}, {}, {}
+SEEN, CALLS, SIGNUPS, ADMIN_FAILS = {}, {}, {}, {}
+ADMIN_KEY = os.environ.get("ADMIN_KEY", "")
 GCALLS = {}   # gid -> last time someone was in the group call
 try:
     with open(FILE) as f:
@@ -54,6 +55,35 @@ def handle(h, method, call_token, ws_url):
             DB["users"][key] = {"name": name}
             save()
             return h.send(200, {"key": key, "name": name})
+        if path in ("admin/check", "admin/delete"):
+            hits = [t for t in ADMIN_FAILS.get(h.ip(), []) if time.time() - t < 3600]
+            if len(hits) >= 10:
+                return h.send(429, {"error": "Subukan ulit mamaya"})
+            given = h.headers.get("X-Admin-Key", "")
+            if not ADMIN_KEY or not hmac.compare_digest(given.encode(), ADMIN_KEY.encode()):
+                ADMIN_FAILS[h.ip()] = hits + [time.time()]
+                return h.send(403, {"error": "Mali ang admin secret"})
+            if path == "admin/check":
+                return h.send(200, {"ok": True})
+            want = " ".join(str(b.get("name", "")).split()).lower()
+            ukey = next((k for k, v in DB["users"].items() if v["name"].lower() == want), None)
+            if ukey is None:
+                return h.send(404, {"error": "Walang ganyang user"})
+            gone = DB["users"].pop(ukey)["name"]
+            for gid in list(DB["groups"]):
+                mem = [n for n in DB["groups"][gid]["members"] if n != gone]
+                if mem:
+                    DB["groups"][gid]["members"] = mem
+                else:
+                    DB["groups"].pop(gid)
+            DB["msgs"] = [x for x in DB["msgs"] if gone not in (x["from"], x["to"])]
+            for cid, c in list(CALLS.items()):
+                if gone in (c["from"], c["to"]):
+                    CALLS.pop(cid)
+            SEEN.pop(gone, None)
+            DB["ver"] += 1
+            save()
+            return h.send(200, {"ok": True})
         user = DB["users"].get(h.headers.get("X-Key", ""))
         if not user:
             return h.send(401, {"error": "Mag-sign up ulit"})
