@@ -29,11 +29,10 @@ fi
 if [ -r /etc/os-release ]; then . /etc/os-release; fi
 [ "${ID:-}" = "debian" ] && [ "${VERSION_ID:-}" = "12" ] || red "Warning: made for Debian 12, you have ${PRETTY_NAME:-unknown}. Continuing anyway."
 
-for p in 80 443; do
-  if ss -ltn "( sport = :$p )" | grep -q LISTEN && ! systemctl is-active --quiet caddy; then
-    red "Port $p is already in use by another program. Stop it first."; exit 1
-  fi
-done
+# 80/443 stay with gomux. App = 8443/tcp, voice = 8880 tcp+udp.
+if ss -ltn "( sport = :8443 )" | grep -q LISTEN && ! systemctl is-active --quiet caddy; then
+  red "Port 8443 is already in use by another program. Stop it first."; exit 1
+fi
 
 export DEBIAN_FRONTEND=noninteractive
 
@@ -86,7 +85,11 @@ setup_swap
 
 info "Installing packages"
 apt-get update -y
-apt-get install -y curl ca-certificates openssl python3 docker.io caddy
+if ! command -v docker >/dev/null && [ ! -f /etc/docker/daemon.json ]; then
+  mkdir -p /etc/docker
+  echo '{ "iptables": false, "ip6tables": false, "bridge": "none" }' > /etc/docker/daemon.json
+fi
+apt-get install -y curl ca-certificates openssl python3 docker.io caddy certbot
 setup_zram
 systemctl enable --now docker
 
@@ -111,7 +114,7 @@ cat > "$CONF_DIR/env" <<ENV
 LIVEKIT_API_KEY=$LIVEKIT_API_KEY
 LIVEKIT_API_SECRET=$LIVEKIT_API_SECRET
 LIVEKIT_URL_INTERNAL=http://127.0.0.1:7880
-PUBLIC_WS_URL=wss://$DOMAIN
+PUBLIC_WS_URL=wss://$DOMAIN:8443
 ADMIN_KEY=$ADMIN_KEY
 STAFF_KEYS=${STAFF_KEYS:-}
 SEATS=10
@@ -123,8 +126,8 @@ chmod 600 "$CONF_DIR/env"
 cat > "$CONF_DIR/livekit.yaml" <<YAML
 port: 7880
 rtc:
-  tcp_port: 7881
-  udp_port: 7882
+  tcp_port: 8880
+  udp_port: 8880
   use_external_ip: true
 room:
   auto_create: true
@@ -184,8 +187,23 @@ docker run -d --name amber-livekit --restart unless-stopped --network host \
   "$LIVEKIT_IMAGE" --config /livekit.yaml >/dev/null
 
 info "Caddy (HTTPS for $DOMAIN)"
+# certificate: gomux is stopped for a few seconds to free port 80 (also at each renewal)
+cat > /usr/local/bin/amber-cert-deploy <<HOOK
+#!/bin/sh
+install -d -o caddy -g caddy -m 700 /etc/caddy/certs
+install -o caddy -g caddy -m 600 /etc/letsencrypt/live/$DOMAIN/fullchain.pem /etc/caddy/certs/amber.crt
+install -o caddy -g caddy -m 600 /etc/letsencrypt/live/$DOMAIN/privkey.pem /etc/caddy/certs/amber.key
+systemctl restart caddy || true
+HOOK
+chmod 755 /usr/local/bin/amber-cert-deploy
+
 cat > /etc/caddy/Caddyfile <<CADDY
-$DOMAIN {
+{
+    auto_https disable_redirects
+}
+
+https://$DOMAIN:8443 {
+    tls /etc/caddy/certs/amber.crt /etc/caddy/certs/amber.key
     handle /api/* {
         reverse_proxy 127.0.0.1:8787
     }
@@ -195,6 +213,13 @@ $DOMAIN {
 }
 CADDY
 
+certbot certonly --standalone -d "$DOMAIN" --non-interactive --agree-tos \
+  --register-unsafely-without-email --keep-until-expiring \
+  --pre-hook "systemctl stop gomux || true" \
+  --post-hook "systemctl start gomux || true" \
+  --deploy-hook /usr/local/bin/amber-cert-deploy
+/usr/local/bin/amber-cert-deploy
+
 systemctl daemon-reload
 systemctl enable --now amber-voice
 systemctl restart amber-voice
@@ -203,7 +228,7 @@ systemctl restart caddy
 
 if command -v ufw >/dev/null && ufw status | grep -q "Status: active"; then
   info "Opening firewall (ufw)"
-  ufw allow 80/tcp; ufw allow 443/tcp; ufw allow 7881/tcp; ufw allow 7882/udp
+  ufw allow 8443/tcp; ufw allow 8880/tcp; ufw allow 8880/udp
 fi
 
 sleep 3
@@ -217,14 +242,14 @@ cat <<OUT
 
   Voice server URL (put this in the app, VoiceConfig.kt):
 
-      https://$DOMAIN
+      https://$DOMAIN:8443
 
   Admin key (keep secret):  $ADMIN_KEY
 
   If you use a cloud firewall / security group, open:
-      80/tcp  443/tcp  7881/tcp  7882/udp
+      8443/tcp  8880/tcp  8880/udp
 
-  Check it:   curl https://$DOMAIN/api/health
+  Check it:   curl https://$DOMAIN:8443/api/health
   Logs:       journalctl -u amber-voice -f      |   docker logs -f amber-livekit
   Admin: in the app long-press the "Rooms" title and type the Admin key. See README.md
   Remove:     sudo bash install.sh --uninstall
