@@ -212,7 +212,7 @@ LAST_SUP = {"v": None}               # latest customer message {name, text}
 MAX_WAITERS = 3000  # phones waiting for alerts at the same time (one small thread each)
 CALLS = {}                  # device id -> {"name","status","t"}   (customer -> owner calls, memory only)
 CALL_RING_SECS = 45
-GC_CALL_ROOM, GC_CALL_MAX = "gc_call", int(os.environ.get("GC_CALL_MAX", "50"))
+GC_CALL_ROOM, GC_CALL_MAX = "gc_call", int(os.environ.get("GC_CALL_MAX", "0"))  # 0 = no limit
 STATS["ring"] = 0           # calls started since the server started
 DIRTY = {"v": False}
 SUP_MAX_MSGS, SUP_MAX_THREADS, SUP_KEEP_DAYS, GC_MAX_MSGS = 200, 3000, 60, 300
@@ -757,7 +757,7 @@ class H(BaseHTTPRequestHandler):
                 names = [p.get("name") or "Guest" for p in participants(GC_CALL_ROOM)]
             except Exception:
                 names = []
-            return self.send(200, {"count": len(names), "names": names[:GC_CALL_MAX]})
+            return self.send(200, {"count": len(names), "names": names[:GC_CALL_MAX or None]})
         if u.path == "/api/call/ringing":
             if not admin:
                 return self.send(403, {"error": "forbidden"})
@@ -776,7 +776,7 @@ class H(BaseHTTPRequestHandler):
         if path == "/api/gccall/join":
             if not admin and (not dev or dev in BANNED):
                 return self.send(403, {"error": "not allowed"})
-            if len(participants(GC_CALL_ROOM)) >= GC_CALL_MAX and not admin:
+            if GC_CALL_MAX and len(participants(GC_CALL_ROOM)) >= GC_CALL_MAX and not admin:
                 return self.send(409, {"error": "the group call is full"})
             identity = ("adm_" if admin else "g_") + uuid.uuid4().hex
             nm = "Admin" if admin else name
