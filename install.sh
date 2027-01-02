@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# AMBER voice room installer  -  LiveKit + token/seat server + Caddy (HTTPS)  -  Debian 12
+# AMBER voice installer  -  LiveKit + token server + Caddy (HTTPS)  -  Debian 12
 #
 #   curl -fsSL https://raw.githubusercontent.com/noelrubio143/amber-voice/main/install.sh | sudo bash
 #   (optional)  DOMAIN=voice.example.com  - otherwise <ip>.sslip.io is used
@@ -148,11 +148,6 @@ else
   chmod 755 "$APP_DIR/token_server.py"
 fi
 
-for f in messenger.py chat.html; do
-  if [ -n "$SELF_DIR" ] && [ -f "$SELF_DIR/$f" ]; then install -m 644 "$SELF_DIR/$f" "$APP_DIR/$f"
-  else curl -fsSL "$REPO_RAW/$f" -o "$APP_DIR/$f"; chmod 644 "$APP_DIR/$f"; fi
-done
-
 cat > /etc/systemd/system/amber-voice.service <<UNIT
 [Unit]
 Description=AMBER voice token/seat server
@@ -175,9 +170,6 @@ StateDirectory=amber-voice
 WantedBy=multi-user.target
 UNIT
 # nobody must be able to read the env through systemd only (root reads it), so nothing else to do
-
-# menu command: type  ambervoice  to see the keys
-curl -fsSL "$REPO_RAW/ambervoice" -o /usr/local/bin/ambervoice 2>/dev/null && chmod +x /usr/local/bin/ambervoice || true
 
 info "LiveKit server (Docker)"
 docker rm -f amber-livekit >/dev/null 2>&1 || true
@@ -251,7 +243,7 @@ cat <<OUT
 
   Check it:   curl https://$DOMAIN:8443/api/health
   Logs:       journalctl -u amber-voice -f      |   docker logs -f amber-livekit
-  Admin: in the app long-press the "Rooms" title and type the Admin key. See README.md
+  Admin key is the owner key; keep it private.
   Remove:     sudo bash install.sh --uninstall
 
 OUT
